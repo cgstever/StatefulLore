@@ -627,6 +627,12 @@ const MODEL_PROFILES = [
     // filled in from the model ladder (tmp/local-tx-test); see MODEL_PROFILES.md beside this file
     { match: 'mag-mell', label: 'Mag Mell 12B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
       lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+    // Ladder 2026-12-18 (30 cards x 5 effect pills, repair): 89/90 TX missing <=1 change, 0 leaks, 25 s median
+    { match: 'qwen3:4b-instruct', label: 'Qwen3 4B Instruct', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
+      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+    // Ladder screen: 14/18 TX all changes, best small-model voices (blind 6/6 + 6/6), ~40 s
+    { match: 'anubis-mini', label: 'Anubis-Mini 8B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
+      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
 ];
 const DEFAULT_PROFILE = { label: 'default', sampler: {}, lore: {}, txMode: 'single', maxRepairs: 0 };
 

@@ -615,6 +615,108 @@ globalThis.overwriteInterceptor = async function (chat, contextSize, abort, type
  * Called by buildScenePage so it can decide how many recent messages to keep
  * and how long the story summary / header sections are allowed to be.
  */
+
+// ── v2.3.0 MODEL PROFILES (Cody 2026-12-18: "Save profiles for them in the statefullore plugin for
+// each that tunes things to make it work perfect"). Picked automatically from the model the request
+// goes to. `sampler` overrides the request's own values; `lore` is handed to the active lore module as
+// globalThis.XCW_PROFILE (the lore decides what its knobs mean); `txMode` drives how a lore-supplied
+// generation plan is run: 'single' (send as is), 'repair' (check the reply with lore.checkReply and
+// reroll up to maxRepairs times, keeping the best), 'beats' (one call per planned paragraph, stitched).
+// First match wins; substrings are matched case-insensitively against the model name.
+const MODEL_PROFILES = [
+    // filled in from the model ladder (tmp/local-tx-test); see MODEL_PROFILES.md beside this file
+    { match: 'mag-mell', label: 'Mag Mell 12B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
+      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+];
+const DEFAULT_PROFILE = { label: 'default', sampler: {}, lore: {}, txMode: 'single', maxRepairs: 0 };
+
+function pickProfile(modelName) {
+    const m = String(modelName || '').toLowerCase();
+    const custom = (settings && Array.isArray(settings.modelProfiles)) ? settings.modelProfiles : [];
+    for (const p of custom.concat(MODEL_PROFILES)) {
+        if (p && p.match && m.includes(String(p.match).toLowerCase())) return Object.assign({}, DEFAULT_PROFILE, p);
+    }
+    return DEFAULT_PROFILE;
+}
+
+function _replyText(json) {
+    try { return json.choices[0].message.content || ''; } catch (_) { return ''; }
+}
+
+// Runs the lore's generation plan for one request. Returns a Response for ST, or null to pass through.
+async function runGenerationPlan(origFetch, url, opts, payload, plan, profile) {
+    if (!plan || !activeLore || typeof activeLore.checkReply !== 'function') return null;
+    if (payload.stream) return null;   // plans need the whole reply; streaming requests pass through
+    const post = async (body) => {
+        const r = await origFetch(url, Object.assign({}, opts, { body: JSON.stringify(body) }));
+        const j = await r.json();
+        return { ok: r.ok, status: r.status, json: j, text: _replyText(j) };
+    };
+    const respond = (base, text) => {
+        const j = JSON.parse(JSON.stringify(base.json || {}));
+        if (j.choices && j.choices[0] && j.choices[0].message) j.choices[0].message.content = text;
+        return new Response(JSON.stringify(j), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    if (profile.txMode === 'beats' && Array.isArray(plan.beatNotes) && plan.beatNotes.length) {
+        // strip the single-pass plan text from the last user turn; the notes carry the beats instead
+        const msgs = payload.messages.map(m => ({ ...m }));
+        const lu = [...msgs].reverse().find(m => m.role === 'user');
+        if (lu && plan.single && lu.content.includes(plan.single)) lu.content = lu.content.replace(plan.single, '').trim();
+        const paras = []; let base = null;
+        const notes = plan.beatNotes.concat(plan.closingNote ? [plan.closingNote] : []);
+        for (let i = 0; i < notes.length; i++) {
+            const isBeat = i < plan.beatNotes.length;
+            let best = null;
+            for (let a = 0; a <= (isBeat ? (profile.maxRepairs || 1) : 0); a++) {
+                const body = Object.assign({}, payload, { messages: msgs.concat(paras.length ? [{ role: 'assistant', content: paras.join('\n\n') }] : [], [{ role: 'system', content: notes[i] }]),
+                    max_tokens: Math.max(160, Math.round((plan.words || 450) / notes.length * 2.2)) });
+                const r = await post(body);
+                if (!r.ok) return null;
+                base = base || r;
+                const t = String(r.text || '').replace(/<\/?[a-zA-Z][\w-]*[^>]*>/g, '').trim();
+                const miss = isBeat ? activeLore.checkReply(t, { beats: [plan.beats[i]] }).missing.length : 0;
+                if (!best || miss < best.miss) best = { t, miss };
+                if (!miss && t.split(/\s+/).length >= 30) break;
+            }
+            paras.push(best.t);
+        }
+        _pushDebugMarker('PLAN_BEATS', { paragraphs: paras.length, profile: profile.label });
+        return respond(base, paras.join('\n\n'));
+    }
+    if (profile.txMode === 'repair') {
+        // One normal pass. If the lore's check finds planned beats missing, write ONLY those beats as
+        // paragraphs (one short call each, continuing from the reply) and set them in before the closing
+        // paragraph. The good writing is kept; nothing is rerolled.
+        const first = await post(payload);
+        if (!first.ok) return null;
+        let text = String(first.text || '');
+        const chk = activeLore.checkReply(text, plan);
+        if (!chk.missingBeats.length || !Array.isArray(plan.beatNotes)) return respond(first, text);
+        const paras = text.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
+        const closing = paras.length > 1 ? paras.pop() : '';
+        const msgs = payload.messages.map(m => ({ ...m }));
+        for (const bi of chk.missingBeats.slice(0, profile.maxRepairs || 3)) {
+            const note = (plan.beatNotes[bi] || '').replace(/^Write the (first|next) paragraph/, 'Write one more paragraph');
+            let got = '';
+            for (let a = 0; a < 2 && !got; a++) {
+                const body = Object.assign({}, payload, { messages: msgs.concat([{ role: 'assistant', content: paras.join('\n\n') }, { role: 'system', content: note }]),
+                    max_tokens: 260 });
+                const r = await post(body);
+                if (!r.ok) break;
+                const t = String(r.text || '').replace(/<\/?[a-zA-Z][\w-]*[^>]*>/g, '').trim();
+                if (t && !activeLore.checkReply(t, { beats: [plan.beats[bi]] }).missing.length) got = t;
+                else if (t && a === 1) got = t;   // second try: keep it even if a keyword is missing
+            }
+            if (got) paras.push(got);
+        }
+        if (closing) paras.push(closing);
+        const fixed = paras.join('\n\n');
+        _pushDebugMarker('PLAN_REPAIR', { profile: profile.label, missing_before: chk.missing, missing_after: activeLore.checkReply(fixed, plan).missing });
+        return respond(first, fixed);
+    }
+    return null;
+}
+
 function getTokenBudgets(contextSize) {
     if (contextSize <= 8192) {
         return { recentMessages: 2, maxSummaryTokens: 200, maxHeaderTokens: 600 };
@@ -1974,6 +2076,13 @@ function saveSettings() {
                         _lastAssembled = null;
                         _pushDebugMarker('TURN_START', { mode: 'chat-completion' });
 
+                        // v2.3.0 — model profile (see MODEL_PROFILES)
+                        const _profile = (settings.modelProfilesEnabled === false) ? DEFAULT_PROFILE
+                            : pickProfile(payload.model || payload.custom_model || '');
+                        try { globalThis.XCW_PROFILE = Object.assign({}, _profile.lore || {}); } catch (_) { /* non-critical */ }
+                        for (const [k, v] of Object.entries(_profile.sampler || {})) payload[k] = v;
+                        _pushDebugMarker('MODEL_PROFILE', { model: payload.model || payload.custom_model || '', profile: _profile.label, txMode: _profile.txMode });
+
                         let state = readMsgState() || {};
                         let personaState = readPersonaState() || {};
 
@@ -2234,6 +2343,17 @@ function saveSettings() {
                             if (_promptForDebug) console.log('[OW] SYSTEM PROMPT:\n' + _promptForDebug);
                             if (turnResult.brief) console.log('[OW] BRIEF:\n' + turnResult.brief);
                             updateDebugPanel(turnResult, state);
+                        }
+
+                        // v2.3.0 — run the lore's generation plan (repair / beats) per the model profile
+                        if (turnResult.generationPlan && _profile.txMode && _profile.txMode !== 'single') {
+                            try {
+                                const _planned = await runGenerationPlan(_origFetch, url, opts, payload, turnResult.generationPlan, _profile);
+                                if (_planned) return _planned;
+                            } catch (ePlan) {
+                                console.warn('[OW] generation plan failed, sending normally:', ePlan);
+                                _pushDebugMarker('PLAN_ERROR', String(ePlan && ePlan.message || ePlan));
+                            }
                         }
 
                     } else if (typeof payload.prompt === 'string') {

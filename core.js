@@ -633,7 +633,9 @@ const MODEL_PROFILES = [
     { match: 'euryale', label: 'Euryale 8B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
       lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
     { match: 'qwen3:4b', label: 'Qwen3 4B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
-      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+      lore: { tx_words: 450, no_prefill: true,
+              reply_hint: 'Answer in character in one or two paragraphs (60 to 120 words): what you say, do and feel, written in first person as the character.' },
+      txMode: 'repair', maxRepairs: 3 },
     { match: 'anubis-mini', label: 'Anubis-Mini 8B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
       lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
     // Ladder 2026-12-18 (30 cards x 5 effect pills, repair): 89/90 TX missing <=1 change, 0 leaks, 25 s median

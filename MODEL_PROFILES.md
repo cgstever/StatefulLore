@@ -1,4 +1,4 @@
-# Model profiles (StatefulLore 2.3.0)
+# Model profiles (StatefulLore 2.3.3)
 
 `MODEL_PROFILES` in `core.js` picks a profile from the model name of each chat-completion request
 (case-insensitive substring; first match wins; `settings.modelProfiles` entries are checked first).
@@ -6,7 +6,7 @@
 | field | meaning |
 |---|---|
 | `sampler` | values written into the request (`temperature`, `top_p`, `frequency_penalty`, `presence_penalty`, ...) |
-| `lore` | handed to the active lore as `globalThis.XCW_PROFILE`; the lore decides what each knob means (X-Change: `tx_words`) |
+| `lore` | handed to the active lore as `globalThis.XCW_PROFILE`; the lore decides what each knob means (X-Change: `tx_words` TX length, `no_prefill` no reply starter, `reply_hint` length/voice note on ordinary turns, `no_form` no scene-form request) |
 | `txMode` | how a lore `generationPlan` is run: `single` (as is), `repair` (check with `lore.checkReply`, write only the missing beats and set them before the closing paragraph), `beats` (one call per planned paragraph, stitched) |
 | `maxRepairs` | `repair`: most beats added; `beats`: retries per paragraph |
 

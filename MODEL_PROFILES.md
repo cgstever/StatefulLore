@@ -1,4 +1,4 @@
-# Model profiles (StatefulLore 2.3.3)
+# Model profiles (StatefulLore 2.3.4)
 
 `MODEL_PROFILES` in `core.js` picks a profile from the model name of each chat-completion request
 (case-insensitive substring; first match wins; `settings.modelProfiles` entries are checked first).

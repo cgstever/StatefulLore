@@ -625,7 +625,16 @@ globalThis.overwriteInterceptor = async function (chat, contextSize, abort, type
 // First match wins; substrings are matched case-insensitively against the model name.
 const MODEL_PROFILES = [
     // filled in from the model ladder (tmp/local-tx-test); see MODEL_PROFILES.md beside this file
+    // Finalist run 2026-12-18: 30 cards (all five gender groups) x 5 effect pills, repair mode, P40.
+    // all-changes / at-most-one-missed / median TX time: Mag Mell 92% / 100% / 70 s · Euryale 83% / 100% / 39 s
+    // · Qwen3 4B 81% / 98% / 25 s · Anubis-Mini 65% / 93% / 52 s. 0 wrong pill counts in all 600 turns.
     { match: 'mag-mell', label: 'Mag Mell 12B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
+      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+    { match: 'euryale', label: 'Euryale 8B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
+      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+    { match: 'qwen3:4b', label: 'Qwen3 4B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
+      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+    { match: 'anubis-mini', label: 'Anubis-Mini 8B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
       lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
     // Ladder 2026-12-18 (30 cards x 5 effect pills, repair): 89/90 TX missing <=1 change, 0 leaks, 25 s median
     { match: 'qwen3:4b-instruct', label: 'Qwen3 4B Instruct', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },

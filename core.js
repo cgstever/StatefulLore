@@ -625,20 +625,22 @@ globalThis.overwriteInterceptor = async function (chat, contextSize, abort, type
 // First match wins; substrings are matched case-insensitively against the model name.
 const MODEL_PROFILES = [
     // filled in from the model ladder (tmp/local-tx-test); see MODEL_PROFILES.md beside this file
+    // Chat test 2026-12-19 (30 cards, 10-turn chats): with the scene form and no hint, Euryale wrote broken form
+    // lines (4/90) and narrated in third person; Qwen with no_form + reply_hint: 0 leaks, first person, ~97 words.
     // Finalist run 2026-12-18: 30 cards (all five gender groups) x 5 effect pills, repair mode, P40.
     // all-changes / at-most-one-missed / median TX time: Mag Mell 92% / 100% / 70 s · Euryale 83% / 100% / 39 s
     // · Qwen3 4B 81% / 98% / 25 s · Anubis-Mini 65% / 93% / 52 s. 0 wrong pill counts in all 600 turns.
     { match: 'mag-mell', label: 'Mag Mell 12B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
-      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+      lore: { tx_words: 450, no_form: true, reply_hint: 'Answer in character in one or two paragraphs (60 to 120 words): what you say, do and feel, written in first person as the character. Write only your own part: never write what the user says or does.' }, txMode: 'repair', maxRepairs: 3 },
     { match: 'euryale', label: 'Euryale 8B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
-      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+      lore: { tx_words: 450, no_form: true, reply_hint: 'Answer in character in one or two paragraphs (60 to 120 words): what you say, do and feel, written in first person as the character. Write only your own part: never write what the user says or does.' }, txMode: 'repair', maxRepairs: 3 },
     { match: 'qwen3:4b', label: 'Qwen3 4B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
       // no_form: it can't fill the scene form (copied the placeholders into its replies), so it writes prose only
       lore: { tx_words: 450, no_prefill: true, no_form: true,
               reply_hint: 'Answer in character in one or two paragraphs (60 to 120 words): what you say, do and feel, written in first person as the character. Write only your own part: never write what the user says or does.' },
       txMode: 'repair', maxRepairs: 3 },
     { match: 'anubis-mini', label: 'Anubis-Mini 8B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
-      lore: { tx_words: 450 }, txMode: 'repair', maxRepairs: 3 },
+      lore: { tx_words: 450, no_form: true, reply_hint: 'Answer in character in one or two paragraphs (60 to 120 words): what you say, do and feel, written in first person as the character. Write only your own part: never write what the user says or does.' }, txMode: 'repair', maxRepairs: 3 },
 ];
 const DEFAULT_PROFILE = { label: 'default', sampler: {}, lore: {}, txMode: 'single', maxRepairs: 0 };
 

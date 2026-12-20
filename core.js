@@ -326,6 +326,11 @@ function readMsgState() {
             // → processTurn runs its regen branch → no turn increment and no
             // per-turn mutation, while the lore is still free to re-roll whatever
             // it re-rolls on a swipe.
+            // v2.3.5 — the SELECTED swipe's own save wins. Swiping back to an earlier reply and
+            // continuing used to load the newest slot's state (a swipe Cody did not keep). Only
+            // a slot still being generated (no save yet) falls back to the newest completed one.
+            const own = msg.variables?.[msg.swipe_id || 0]?.state;
+            if (own !== undefined) return _cloneState(own);
             if (msg.variables && typeof msg.variables === 'object') {
                 const slotKeys = Object.keys(msg.variables)
                     .map(k => parseInt(k, 10))
@@ -375,7 +380,16 @@ function readPersonaState() {
         if (!msg.is_user && !msg.is_system) {
             const ps = msg.variables?.[msg.swipe_id || 0]?.personaState;
             if (ps !== undefined) return _cloneState(ps);
-            // No personaState on this swipe/message — keep searching backwards
+            // v2.3.5 — same as readMsgState: a swipe still being generated has no save yet, so use
+            // the newest completed swipe of THIS message, not the previous message's persona state.
+            if (msg.variables && typeof msg.variables === 'object') {
+                const slots = Object.keys(msg.variables).map(k => parseInt(k, 10)).filter(k => !isNaN(k)).sort((a, b) => b - a);
+                for (const k of slots) {
+                    const p2 = msg.variables[k]?.personaState;
+                    if (p2 !== undefined) return _cloneState(p2);
+                }
+            }
+            // No personaState on any swipe of this message — keep searching backwards
         }
     }
     return null;

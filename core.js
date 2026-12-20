@@ -341,6 +341,11 @@ function readMsgState() {
             // a slot still being generated (no save yet) falls back to the newest completed one.
             const own = msg.variables?.[msg.swipe_id || 0]?.state;
             if (own !== undefined) return _cloneState(own);
+            // v2.3.7 — a swipe being generated (the chat's LAST message, selected slot not saved yet) starts
+            // from the reply BEFORE it, so every swipe re-rolls the turn from the same starting point
+            // (Cody 12/20: "swipes and regens should use the last messages state"). A plain Regenerate
+            // already lands here because SillyTavern removes the reply first.
+            if (i === chat.length - 1) continue;
             if (msg.variables && typeof msg.variables === 'object') {
                 const slotKeys = Object.keys(msg.variables)
                     .map(k => parseInt(k, 10))
@@ -390,6 +395,7 @@ function readPersonaState() {
         if (!msg.is_user && !msg.is_system) {
             const ps = msg.variables?.[msg.swipe_id || 0]?.personaState;
             if (ps !== undefined) return _cloneState(ps);
+            if (i === chat.length - 1) continue;   // v2.3.7 — a swipe being generated starts from the reply before it
             // v2.3.5 — same as readMsgState: a swipe still being generated has no save yet, so use
             // the newest completed swipe of THIS message, not the previous message's persona state.
             if (msg.variables && typeof msg.variables === 'object') {

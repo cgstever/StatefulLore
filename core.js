@@ -145,15 +145,7 @@ async function _writeSidecarDebug(state) {
 
         // Chat ID resolver — try ST APIs, fall back to first-message send_date
         // (unique-per-chat, deterministic across reloads, safe for filenames).
-        let chatId = null;
-        try {
-            if (typeof ctx.getCurrentChatId === 'function') chatId = ctx.getCurrentChatId();
-            if (!chatId && typeof globalThis.getCurrentChatId === 'function') chatId = globalThis.getCurrentChatId();
-            if (!chatId && ctx.chat_metadata && ctx.chat_metadata.chat_id_hash) chatId = String(ctx.chat_metadata.chat_id_hash);
-            if (!chatId && Array.isArray(ctx.chat) && ctx.chat.length > 0 && ctx.chat[0] && ctx.chat[0].send_date) {
-                chatId = String(ctx.chat[0].send_date);
-            }
-        } catch (_) { /* ignore */ }
+        const chatId = _currentChatId(ctx);
         if (!chatId) {
             console.warn('[XCW-sidecar] No chat ID — skipping sidecar (debug stays in main JSONL this turn)');
             return;
@@ -292,6 +284,24 @@ function _buildAssembledCapture(opts) {
 }
 
 // -- Message-based state helpers ---------------------------------------------
+
+// v2.3.6 — one chat-id resolver: ST APIs, then the chat's id hash, then the first message's send_date
+// (unique per chat, stable across reloads). Used for sidecar names and handed to the lore as `chatId`
+// so it reloads its in-memory state only when the chat changes (Cody 12/20: "relaoding every should
+// ony happen if the chat hash changes").
+function _currentChatId(ctx) {
+    let chatId = null;
+    try {
+        ctx = ctx || SillyTavern.getContext();
+        if (typeof ctx.getCurrentChatId === 'function') chatId = ctx.getCurrentChatId();
+        if (!chatId && typeof globalThis.getCurrentChatId === 'function') chatId = globalThis.getCurrentChatId();
+        if (!chatId && ctx.chat_metadata && ctx.chat_metadata.chat_id_hash) chatId = String(ctx.chat_metadata.chat_id_hash);
+        if (!chatId && Array.isArray(ctx.chat) && ctx.chat.length > 0 && ctx.chat[0] && ctx.chat[0].send_date) {
+            chatId = String(ctx.chat[0].send_date);
+        }
+    } catch (_) { /* ignore */ }
+    return chatId ? String(chatId) : null;
+}
 
 // v2.0.10 — DEEP-CLONE state on read. Prior versions returned a reference to
 // the stored state object, which meant every swipe of a turn (and even prior
@@ -2173,6 +2183,7 @@ function saveSettings() {
                                 messages,
                                 state,
                                 personaState,
+                                chatId: _currentChatId(),
                                 config: activeLore._config || {},
                                 charNameHint: charData?.name || null,
                                 personaName: ctx.name1 || null,
@@ -2435,6 +2446,7 @@ function saveSettings() {
                                     messages: messagesTX,
                                     state,
                                     personaState,
+                                    chatId: _currentChatId(),
                                     config: activeLore._config || {},
                                     charNameHint: charDataTX?.name || null,
                                     personaName: ctx.name1 || null,

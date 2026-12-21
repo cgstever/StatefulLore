@@ -33,6 +33,7 @@ const DEFAULTS = {
     // True keeps the long-standing behaviour; turn it off if you'd rather open
     // the panel yourself from the Float button.
     autoOpenHud: true,
+    characterFollowUps: true,
 };
 
 // -- Runtime state -----------------------------------------------------------
@@ -40,6 +41,7 @@ const DEFAULTS = {
 let settings = {};
 let activeLore = null;
 let lastTurnResult = null;
+let replyRevision = 0;
 
 // -- Debug log buffer (v2.0.5) ----------------------------------------------
 // Captures one turn's worth of [OW]/[XCW]/[XR] console output + explicit
@@ -434,33 +436,19 @@ async function writePersonaState(personaState) {
 // turn whose updateHud() call in the fetch interceptor was skipped (errors,
 // unusual paths) leaves the HUD frozen on the prior clone. Doing it here is
 // the catch-all — every successful state write also pings the HUD.
-async function writeTurnState(state, personaState) {
+async function writeTurnState(state, personaState, msg, slot, isCurrent, onCommit) {
     const ctx = SillyTavern.getContext();
-    const chat = ctx.chat || [];
     _flushDebugBuffer(state);
-    // v2.0.14 — offload heavy debug fields to per-turn sidecar file BEFORE saveChat.
-    // Strips state._xrebuild and state._debug_dump.assembled on successful upload,
-    // dropping ~310KB/turn of bloat from the chat JSONL. Falls back to old behavior
-    // (debug stays in main file) if upload fails. Never throws.
     await _writeSidecarDebug(state);
-    for (let i = chat.length - 1; i >= 0; i--) {
-        const msg = chat[i];
-        if (!msg.is_user && !msg.is_system) {
-            msg.variables = msg.variables || {};
-            msg.variables[msg.swipe_id || 0] = {
-                ...(msg.variables[msg.swipe_id || 0] || {}),
-                state,
-                personaState,
-            };
-            await ctx.saveChat();
-            try {
-                if (activeLore && typeof activeLore.updateHud === 'function') {
-                    activeLore.updateHud(state, activeLore._config);
-                }
-            } catch (_) { /* HUD refresh is best-effort */ }
-            return;
-        }
+    if (!isCurrent()) return false;
+    onCommit?.();
+    msg.variables ??= {};
+    msg.variables[slot] = { ...msg.variables[slot], state, personaState };
+    await ctx.saveChat();
+    if (SillyTavern.getContext().chat.at(-1) === msg && (msg.swipe_id || 0) === slot) {
+        try { activeLore?.updateHud?.(state, activeLore._config); } catch (_) { /* best effort */ }
     }
+    return true;
 }
 
 // -- Lore module loading -----------------------------------------------------
@@ -1082,7 +1070,49 @@ function applyInjection(chat, inj, stFormat) {
 
 // -- Post-response handler ---------------------------------------------------
 
-async function onMessageReceived(messageIndex) {
+// A follow-up is another generation on the selected reply, using its saved state.
+// Keep the engine input separate from the rewritten backend payload.
+function makeReplyFollowUp(origFetch, url, opts, payload, ctx, input, lore) {
+    const textMode = typeof payload.prompt === 'string' && !Array.isArray(payload.messages);
+    const api = ctx.mainApi;
+    return async (reply, state, personaState, stillSelected) => {
+        const messages = [...input.messages, { role: 'assistant', content: reply }];
+        const turn = await lore.processTurn({ ...input, messages, state: _cloneState(state),
+            personaState: _cloneState(personaState), followUp: true });
+        if (!turn?.state || turn.ok === false || !stillSelected()) return null;
+        // Only the engine's current instructions and visible reply belong in this
+        // request. Old user input could repeat an action or reveal a hidden event.
+        const pending = { ...turn, scrubbed_messages: null, scrubbedRecentMessages: null };
+        for (const key of ['systemPrompt', 'header', 'brief', 'priorityDirective', 'storySummary']) {
+            pending[key] = resolveMacros(pending[key], ctx);
+        }
+        pending.inject = (pending.inject || []).map(i => ({ ...i, text: resolveMacros(i.text, ctx) }));
+        const visible = [
+            { role: 'system', content: pending.systemPrompt || '' },
+            { role: 'assistant', content: reply },
+            { role: 'user', content: 'Continue the same reply in character. Write only what happens immediately afterward. Leave the next choice to the player.' },
+        ];
+        const rendered = buildScenePage(pending, visible);
+        if (pending.priorityDirective) rendered.push({ role: 'system', content: pending.priorityDirective });
+        const body = { ...payload, stream: false };
+        if (Object.hasOwn(body, 'n')) body.n = 1;
+        for (const key of ['tools', 'tool_choice', 'response_format', 'json_schema', 'stream_options']) delete body[key];
+        if (textMode) body.prompt = messagesToChatML(rendered);
+        else body.messages = rendered;
+        const response = await origFetch(url, { ...opts, body: JSON.stringify(body) });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        let extra = ctx.extractMessageFromData(await response.json(), api)?.trim() || '';
+        if (extra.startsWith(reply)) extra = extra.slice(reply.length).trim();
+        if (!extra || !stillSelected()) return null;
+        const finished = await lore.handleResponse({ assistantText: extra, userText: '',
+            state: turn.state, events: turn.events || {}, config: input.config, followUp: true });
+        if (!finished?.state || finished.ok === false) return null;
+        extra = (finished.cleanedText ?? finished.cleaned_text ?? extra).trim();
+        return extra ? { extra, state: finished.state, persona: turn.persona_state ?? personaState } : null;
+    };
+}
+
+async function onMessageReceived(messageIndex, type) {
     if (!settings.enabled || !lastTurnResult) return;
 
     const ctx = SillyTavern.getContext();
@@ -1090,7 +1120,24 @@ async function onMessageReceived(messageIndex) {
     if (!chat || messageIndex < 0 || messageIndex >= chat.length) return;
 
     const msg = chat[messageIndex];
-    if (!msg || msg.is_user) return;
+    if (!msg || msg.is_user || msg.is_system || messageIndex !== chat.length - 1) return;
+
+    const turn = lastTurnResult;
+    const revision = replyRevision;
+    if (turn._chatId !== _currentChatId(ctx) || turn._lore !== activeLore) return;
+    lastTurnResult = null; // consume once, even if ST delivers this event twice
+    const slot = msg.swipe_id || 0;
+    const isCurrent = () => {
+        const now = SillyTavern.getContext();
+        return turn._lore === activeLore && turn._chatId === _currentChatId(now)
+            && now.chat.length === messageIndex + 1 && now.chat[messageIndex] === msg
+            && (msg.swipe_id || 0) === slot;
+    };
+    const setReplyText = text => {
+        msg.mes = text;
+        if (Array.isArray(msg.swipes)) msg.swipes[slot] = text;
+        ctx.updateMessageBlock?.(messageIndex, msg);
+    };
 
     const assistantText = msg.mes || '';
 
@@ -1109,14 +1156,14 @@ async function onMessageReceived(messageIndex) {
     let result;
 
     if (activeLore && typeof activeLore.handleResponse === 'function') {
-        const evts = lastTurnResult.events || {};
+        const evts = turn.events || {};
         const _hrStart = performance.now ? performance.now() : Date.now();
         _pushDebugMarker('HANDLE_RESPONSE_START');
         try {
             result = await activeLore.handleResponse({
                 assistantText,
                 userText,
-                state: lastTurnResult.state,
+                state: turn.state,
                 events: evts,
                 config: activeLore._config || {},
             });
@@ -1146,30 +1193,29 @@ async function onMessageReceived(messageIndex) {
         }
     } catch (_) { /* swallow */ }
 
-    if (result?.ok) {
-        await writeTurnState(result.state, lastTurnResult?._personaState);
-        // v2.0.12 — expose to window so engine HUD live-state read can find it
-        try {
-            if (typeof window !== 'undefined') window._owLastTurnState = result.state;
-        } catch (_) { /* non-critical */ }
-        const cleaned = result.cleanedText || result.cleaned_text;
-        if (cleaned && cleaned !== assistantText) {
-            msg.mes = cleaned;
-            const el = document.querySelector(`#chat .mes[mesid="${messageIndex}"] .mes_text`);
-            if (el) {
-                el.innerHTML = ctx.messageFormatting?.(cleaned, msg.name, msg.is_system, msg.is_user, messageIndex) || cleaned;
-            }
-        }
-        // Refresh HUD after assistant response processed
-        if (activeLore && typeof activeLore.updateHud === 'function') {
-            activeLore.updateHud(result.state, activeLore._config);
-        }
-    } else {
-        // handleResponse didn't run — persist processTurn state to the new message
-        await writeTurnState(lastTurnResult?.state, lastTurnResult?._personaState);
-    }
+    if (!isCurrent() || msg.mes !== assistantText) return;
+    const cleaned = result?.cleanedText ?? result?.cleaned_text ?? assistantText;
+    if (cleaned !== assistantText) setReplyText(cleaned);
+    const state = result?.ok ? result.state : turn.state;
+    if (!await writeTurnState(state, turn._personaState, msg, slot, isCurrent)) return;
+    if (!isCurrent()) return;
+    window._owLastTurnState = state;
 
-    lastTurnResult = null;
+    if (!result?.followUp || !settings.characterFollowUps || !turn._followUp
+        || !cleaned.trim() || ['continue', 'append', 'appendFinal'].includes(type)) return;
+    const stillSelected = () => revision === replyRevision && settings.enabled && settings.characterFollowUps && isCurrent()
+        && msg.mes === cleaned && msg.variables?.[slot]?.state === state;
+    try {
+        if (!stillSelected()) return;
+        const finish = await turn._followUp(cleaned, state, turn._personaState, stillSelected);
+        if (!finish || !stillSelected()) return;
+        await writeTurnState(finish.state, finish.persona, msg, slot, stillSelected, () => {
+            setReplyText(cleaned.trimEnd() + '\n\n' + finish.extra);
+            window._owLastTurnState = finish.state;
+        });
+    } catch (err) {
+        console.warn('[OW] Character follow-up failed:', err.message);
+    }
 }
 
 // -- Settings UI -------------------------------------------------------------
@@ -1231,6 +1277,10 @@ function getSettingsHtml() {
                     The model receives only the character card, current state, story
                     summary, and last few messages.
                 </small>
+                <label style="margin-bottom:6px; display:flex; align-items:center; gap:6px;">
+                    <input type="checkbox" id="ow-character-follow-ups">
+                    <span>Continue character replies when a lore event calls for it</span>
+                </label>
                 <label style="margin-bottom:6px; display:flex; align-items:center; gap:6px;">
                     <input type="checkbox" id="ow-auto-open-hud">
                     <span>Auto-open HUD on startup</span>
@@ -1324,6 +1374,7 @@ function bindSettingsEvents() {
     bindCheckbox('ow-auto-open-hud', 'autoOpenHud', (v) => {
         if (v) openActiveFloat();   // tick it and the panel appears straight away
     });
+    bindCheckbox('ow-character-follow-ups', 'characterFollowUps');
     bindCheckbox('ow-skip-greeting', 'skipGreetingInHistory');
 
     const recentMsgEl = document.getElementById('ow-recent-msg-count');
@@ -2075,6 +2126,11 @@ function saveSettings() {
     const { eventSource, event_types } = ctx;
     if (eventSource && event_types) {
         eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
+        // Streaming can unlock the UI before MESSAGE_RECEIVED has finished.
+        for (const name of ['GENERATION_STARTED', 'GENERATION_STOPPED', 'MESSAGE_SWIPED',
+            'MESSAGE_EDITED', 'MESSAGE_DELETED', 'CHAT_CHANGED']) {
+            if (event_types[name]) eventSource.on(event_types[name], () => { replyRevision++; });
+        }
 
         // Reload saved state + refresh HUD when user switches to a different chat
         if (event_types.CHAT_CHANGED) {
@@ -2180,11 +2236,11 @@ function saveSettings() {
                         const _ctxPersona = ctx.persona && String(ctx.persona).trim();
                         const _sysMsgFallback = (!_ctxPersona && sysMsg && sysMsg.content && sysMsg.content.trim()) || '';
                         const _personaDesc = _ctxPersona || _sysMsgFallback;
-                        let turnResult;
+                        let turnResult, turnInput;
                         const _ptStart = performance.now ? performance.now() : Date.now();
                         _pushDebugMarker('PROCESS_TURN_START');
                         try {
-                            turnResult = await activeLore.processTurn({
+                            turnInput = {
                                 systemText,
                                 messages,
                                 state,
@@ -2205,7 +2261,8 @@ function saveSettings() {
                                 cardExampleDialogue: (charData?.data?.mes_example) || charData?.mes_example || '',
                                 locationOverride: settings.locationOverride || '',
                                 scenarioOverride: settings.scenarioOverride || '',
-                            });
+                            };
+                            turnResult = await activeLore.processTurn(turnInput);
                         } catch (ex) {
                             console.error('[OW] processTurn error:', ex);
                             _pushDebugMarker('PROCESS_TURN_ERROR', String(ex && ex.stack || ex));
@@ -2230,7 +2287,7 @@ function saveSettings() {
                         state = turnResult.state || state;
                         personaState = turnResult.persona_state || personaState;
 
-                        lastTurnResult = { ...turnResult, _mode: 'fetch-chat', _personaState: personaState };
+                        lastTurnResult = { ...turnResult, _mode: 'fetch-chat', _personaState: personaState, _chatId: turnInput.chatId, _lore: activeLore };
 
                         // v2.0.12 — expose post-processTurn state on window so the engine's
                         // HUD live-state read can find it even before writeTurnState has
@@ -2390,6 +2447,8 @@ function saveSettings() {
                             updateDebugPanel(turnResult, state);
                         }
 
+                        lastTurnResult._followUp = makeReplyFollowUp(_origFetch, url, opts, payload, ctx, turnInput, activeLore);
+
                         // v2.3.0 — run the lore's generation plan (repair / beats) per the model profile
                         if (turnResult.generationPlan && _profile.txMode && _profile.txMode !== 'single') {
                             try {
@@ -2445,9 +2504,9 @@ function saveSettings() {
                             const charDataTX = ctx.characters?.[ctx.characterId];
 
                             // Run lore engine
-                            let turnResultTX;
+                            let turnResultTX, turnInput;
                             try {
-                                turnResultTX = await activeLore.processTurn({
+                                turnInput = {
                                     systemText,
                                     messages: messagesTX,
                                     state,
@@ -2465,7 +2524,8 @@ function saveSettings() {
                                     cardExampleDialogue: (charDataTX?.data?.mes_example) || charDataTX?.mes_example || '',
                                     locationOverride: settings.locationOverride || '',
                                     scenarioOverride: settings.scenarioOverride || '',
-                                });
+                                };
+                                turnResultTX = await activeLore.processTurn(turnInput);
                             } catch (ex) {
                                 console.error('[OW] processTurn error (text completion):', ex);
                                 // passthrough on error
@@ -2475,7 +2535,7 @@ function saveSettings() {
                                 state = turnResultTX.state || state;
                                 personaState = turnResultTX.persona_state || personaState;
 
-                                lastTurnResult = { ...turnResultTX, _mode: 'fetch-text', _personaState: personaState };
+                                lastTurnResult = { ...turnResultTX, _mode: 'fetch-text', _personaState: personaState, _chatId: turnInput.chatId, _lore: activeLore };
 
                                 // v2.0.12 — see chat-completion path above for rationale
                                 try {
@@ -2560,6 +2620,7 @@ function saveSettings() {
                                 payload.prompt = messagesToChatML(assembledMessages);
                                 // Remove messages array so the backend uses our prompt string
                                 delete payload.messages;
+                                lastTurnResult._followUp = makeReplyFollowUp(_origFetch, url, opts, payload, ctx, turnInput, activeLore);
                                 opts.body = JSON.stringify(payload);
 
                                 // v2.0.5 — capture text-completion prompt for off-device debugging

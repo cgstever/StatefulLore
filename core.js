@@ -516,8 +516,9 @@ async function importAndActivateLore(source, filename, { sourceUrl = null } = {}
         settings.server_lores = settings.server_lores || {};
         const prev = typeof settings.server_lores[key] === 'object' ? settings.server_lores[key] : {};
         const entry = { path: serverPath, name: lore.name || key, version: lore.version || '?' };
-        entry.sourceUrl  = sourceUrl || lore.sourceUrl || prev.sourceUrl || null;
-        entry.versionUrl = lore.versionUrl || prev.versionUrl || null;
+        // v2.3.11 — a lore may declare its URLs inside data (X-Change World does); older builds saved null.
+        entry.sourceUrl  = sourceUrl || lore.sourceUrl || lore.data?.sourceUrl || prev.sourceUrl || null;
+        entry.versionUrl = lore.versionUrl || lore.data?.versionUrl || prev.versionUrl || null;
         settings.server_lores[key] = entry;
         console.log(`[OW] Lore persisted to ST server: ${serverPath}`);
     } catch (ex) {
@@ -536,8 +537,9 @@ function _loreSourceVersion(source) {
     return (String(source).slice(0, 4000).match(/"version"\s*:\s*"([^"]+)"/) || [])[1] || null;
 }
 function _githubApiUrl(url) {
-    const m = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/([^?#]+)/.exec(url);
-    return m ? `https://api.github.com/repos/${m[1]}/${m[2]}/contents/${m[4]}?ref=${m[3]}` : null;
+    // raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>, or .../refs/heads/<branch>/<path> (and refs/tags).
+    const m = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/(?:heads|tags)\/)?([^/]+)\/([^?#]+)/.exec(url);
+    return m ? `https://api.github.com/repos/${m[1]}/${m[2]}/contents/${m[4]}?ref=${encodeURIComponent(m[3])}` : null;
 }
 async function loadLoreFromUrl(url, expectVersion = null) {
     const bustUrl = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
@@ -552,6 +554,10 @@ async function loadLoreFromUrl(url, expectVersion = null) {
             const text = await fresh.text();
             if (_loreSourceVersion(text) === expectVersion) source = text;
         }
+    }
+    // Never activate or save a copy that isn't the announced version; the stored module stays as it was.
+    if (expectVersion && _loreSourceVersion(source) !== expectVersion) {
+        throw new Error(`GitHub is still serving v${_loreSourceVersion(source) || '?'} instead of v${expectVersion}; try again in a few minutes`);
     }
     const filename = url.split('/').pop().split('?')[0] || 'lore.js';
     return importAndActivateLore(source, filename, { sourceUrl: url });
@@ -581,7 +587,9 @@ async function syncLoreFromServer(key, serverPath) {
     const lore = await loadLoreFromSource(source, key);
     // Upgrade legacy string entry to rich object — preserve sourceUrl/versionUrl
     const prev = typeof settings.server_lores[key] === 'object' ? settings.server_lores[key] : {};
-    settings.server_lores[key] = { ...prev, path: serverPath, name: lore.name || key, version: lore.version || '?' };
+    settings.server_lores[key] = { ...prev, path: serverPath, name: lore.name || key, version: lore.version || '?',
+        sourceUrl: prev.sourceUrl || lore.sourceUrl || lore.data?.sourceUrl || null,
+        versionUrl: prev.versionUrl || lore.versionUrl || lore.data?.versionUrl || null };
     saveSettings();
     console.log(`[OW] Loaded from server: ${key} v${lore.version || '?'}`);
     return { lore, source };
@@ -592,8 +600,8 @@ async function syncLoreFromServer(key, serverPath) {
 async function checkForLoreUpdate(silent = false) {
     const key = settings.active_lore;
     const entry = settings.server_lores?.[key];
-    const versionUrl = (typeof entry === 'object' && entry?.versionUrl) || null;
-    const sourceUrl  = (typeof entry === 'object' && entry?.sourceUrl)  || null;
+    const versionUrl = (typeof entry === 'object' && entry?.versionUrl) || activeLore?.versionUrl || activeLore?.data?.versionUrl || null;
+    const sourceUrl  = (typeof entry === 'object' && entry?.sourceUrl)  || activeLore?.sourceUrl || activeLore?.data?.sourceUrl || null;
 
     if (!sourceUrl) {
         if (!silent) showLoreInfo('No source URL stored for this lore.', 'err');

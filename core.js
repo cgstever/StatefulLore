@@ -528,11 +528,31 @@ async function importAndActivateLore(source, filename, { sourceUrl = null } = {}
     return lore;
 }
 
-async function loadLoreFromUrl(url) {
+// v2.3.10 — raw.githubusercontent.com ignores the ?t= query in its cache key (5-minute max-age), so
+// an update right after a push can download the previous file even though version.json is already
+// new (Cody 12/22: "Updated v7.29.6 → v7.29.6"). When the file's own version isn't the expected one,
+// fetch the same file through the GitHub contents API, which serves the branch head.
+function _loreSourceVersion(source) {
+    return (String(source).slice(0, 4000).match(/"version"\s*:\s*"([^"]+)"/) || [])[1] || null;
+}
+function _githubApiUrl(url) {
+    const m = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/([^?#]+)/.exec(url);
+    return m ? `https://api.github.com/repos/${m[1]}/${m[2]}/contents/${m[4]}?ref=${m[3]}` : null;
+}
+async function loadLoreFromUrl(url, expectVersion = null) {
     const bustUrl = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
-    const resp = await fetch(bustUrl);
+    const resp = await fetch(bustUrl, { cache: 'no-store' });
     if (!resp.ok) throw new Error(`Fetch ${url} failed: ${resp.status}`);
-    const source = await resp.text();
+    let source = await resp.text();
+    const apiUrl = expectVersion && _loreSourceVersion(source) !== expectVersion ? _githubApiUrl(url) : null;
+    if (apiUrl) {
+        console.warn(`[OW] ${url} served v${_loreSourceVersion(source)}, expected v${expectVersion}; fetching the branch head`);
+        const fresh = await fetch(apiUrl, { cache: 'no-store', headers: { Accept: 'application/vnd.github.raw' } });
+        if (fresh.ok) {
+            const text = await fresh.text();
+            if (_loreSourceVersion(text) === expectVersion) source = text;
+        }
+    }
     const filename = url.split('/').pop().split('?')[0] || 'lore.js';
     return importAndActivateLore(source, filename, { sourceUrl: url });
 }
@@ -586,10 +606,11 @@ async function checkForLoreUpdate(silent = false) {
     if (!silent) showLoreInfo('Checking for updates...', '');
     try {
         // If a versionUrl is available, do a lightweight version check first
+        let remoteVersion = null;
         if (versionUrl) {
-            const resp = await fetch(versionUrl + (versionUrl.includes('?') ? '&' : '?') + 't=' + Date.now());
+            const resp = await fetch(versionUrl + (versionUrl.includes('?') ? '&' : '?') + 't=' + Date.now(), { cache: 'no-store' });
             if (!resp.ok) throw new Error(`Version check failed: ${resp.status}`);
-            const { version: remoteVersion } = await resp.json();
+            ({ version: remoteVersion } = await resp.json());
 
             if (priorVersion === remoteVersion) {
                 if (!silent) showLoreInfo(`Already up to date: v${priorVersion}`, 'ok');
@@ -601,7 +622,7 @@ async function checkForLoreUpdate(silent = false) {
         }
 
         // Re-fetch the full lore from its source URL — await persists the new bytes to ST server.
-        await loadLoreFromUrl(sourceUrl);
+        await loadLoreFromUrl(sourceUrl, remoteVersion);
         const newVersion = activeLore?.version || '?';
         const fromTo = priorVersion ? `v${priorVersion} → v${newVersion}` : `v${newVersion}`;
         showLoreInfo(`Updated ${fromTo} — Reload to apply`, 'ok');

@@ -436,17 +436,27 @@ async function writePersonaState(personaState) {
 // turn whose updateHud() call in the fetch interceptor was skipped (errors,
 // unusual paths) leaves the HUD frozen on the prior clone. Doing it here is
 // the catch-all — every successful state write also pings the HUD.
-async function writeTurnState(state, personaState, msg, slot, isCurrent, onCommit) {
+async function writeTurnState(state, personaState, msg, slot, isCurrent, replyText) {
     const ctx = SillyTavern.getContext();
     _flushDebugBuffer(state);
     await _writeSidecarDebug(state);
     if (!isCurrent()) return false;
-    onCommit?.();
+    const textChanged = replyText !== msg.mes;
     msg.variables ??= {};
     msg.variables[slot] = { ...msg.variables[slot], state, personaState };
+    if (textChanged) {
+        msg.mes = replyText;
+        if (Array.isArray(msg.swipes)) msg.swipes[slot] = replyText;
+    }
+    window._owLastTurnState = state;
     await ctx.saveChat();
-    if (SillyTavern.getContext().chat.at(-1) === msg && (msg.swipe_id || 0) === slot) {
+    if (SillyTavern.getContext().chat.at(-1) === msg && (msg.swipe_id || 0) === slot
+        && msg.variables?.[slot]?.state === state) {
         try { activeLore?.updateHud?.(state, activeLore._config); } catch (_) { /* best effort */ }
+        if (textChanged) {
+            try { ctx.updateMessageBlock?.(ctx.chat.length - 1, msg); }
+            catch (err) { console.warn('[OW] Saved reply could not be redrawn:', err.message); }
+        }
     }
     return true;
 }
@@ -1133,12 +1143,6 @@ async function onMessageReceived(messageIndex, type) {
             && now.chat.length === messageIndex + 1 && now.chat[messageIndex] === msg
             && (msg.swipe_id || 0) === slot;
     };
-    const setReplyText = text => {
-        msg.mes = text;
-        if (Array.isArray(msg.swipes)) msg.swipes[slot] = text;
-        ctx.updateMessageBlock?.(messageIndex, msg);
-    };
-
     const assistantText = msg.mes || '';
 
     // Find the last user message before this assistant reply (for turn log compression)
@@ -1195,11 +1199,9 @@ async function onMessageReceived(messageIndex, type) {
 
     if (!isCurrent() || msg.mes !== assistantText) return;
     const cleaned = result?.cleanedText ?? result?.cleaned_text ?? assistantText;
-    if (cleaned !== assistantText) setReplyText(cleaned);
     const state = result?.ok ? result.state : turn.state;
-    if (!await writeTurnState(state, turn._personaState, msg, slot, isCurrent)) return;
+    if (!await writeTurnState(state, turn._personaState, msg, slot, () => isCurrent() && msg.mes === assistantText, cleaned)) return;
     if (!isCurrent()) return;
-    window._owLastTurnState = state;
 
     if (!result?.followUp || !settings.characterFollowUps || !turn._followUp
         || !cleaned.trim() || ['continue', 'append', 'appendFinal'].includes(type)) return;
@@ -1209,10 +1211,8 @@ async function onMessageReceived(messageIndex, type) {
         if (!stillSelected()) return;
         const finish = await turn._followUp(cleaned, state, turn._personaState, stillSelected);
         if (!finish || !stillSelected()) return;
-        await writeTurnState(finish.state, finish.persona, msg, slot, stillSelected, () => {
-            setReplyText(cleaned.trimEnd() + '\n\n' + finish.extra);
-            window._owLastTurnState = finish.state;
-        });
+        await writeTurnState(finish.state, finish.persona, msg, slot, stillSelected,
+            cleaned.trimEnd() + '\n\n' + finish.extra);
     } catch (err) {
         console.warn('[OW] Character follow-up failed:', err.message);
     }

@@ -436,10 +436,12 @@ async function writePersonaState(personaState) {
 // turn whose updateHud() call in the fetch interceptor was skipped (errors,
 // unusual paths) leaves the HUD frozen on the prior clone. Doing it here is
 // the catch-all — every successful state write also pings the HUD.
-async function writeTurnState(state, personaState, msg, slot, isCurrent, replyText) {
+async function writeTurnState(state, personaState, msg, slot, isCurrent, replyText, debug = true) {
     const ctx = SillyTavern.getContext();
-    _flushDebugBuffer(state);
-    await _writeSidecarDebug(state);
+    if (debug) {
+        _flushDebugBuffer(state);
+        await _writeSidecarDebug(state);
+    }
     if (!isCurrent()) return false;
     const textChanged = replyText !== msg.mes;
     msg.variables ??= {};
@@ -1151,6 +1153,21 @@ function makeReplyFollowUp(origFetch, url, opts, payload, ctx, input, lore) {
     };
 }
 
+// v2.3.12 — one short hidden question about the finished reply, to the same model and connection. The lore writes the
+// question and reads the answer (replyQuestion / applyAnswer); nothing of it is shown in the chat.
+function makeReplyQuestion(origFetch, url, opts, payload, ctx) {
+    const api = ctx.mainApi;
+    return async (question) => {
+        const body = { ...payload, messages: question.messages, stream: false, temperature: 0, max_tokens: question.maxTokens || 300,
+            json_schema: { name: 'answer', strict: true, value: question.schema } };
+        if (Object.hasOwn(body, 'n')) body.n = 1;
+        for (const key of ['tools', 'tool_choice', 'response_format', 'stream_options', 'max_completion_tokens', 'stop']) delete body[key];
+        const response = await origFetch(url, { ...opts, body: JSON.stringify(body), signal: AbortSignal.timeout(45000) });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return ctx.extractMessageFromData(await response.json(), api) || '';
+    };
+}
+
 async function onMessageReceived(messageIndex, type) {
     if (!settings.enabled || !lastTurnResult) return;
 
@@ -1232,18 +1249,38 @@ async function onMessageReceived(messageIndex, type) {
     if (!await writeTurnState(state, turn._personaState, msg, slot, () => isCurrent() && msg.mes === assistantText, cleaned)) return;
     if (!isCurrent()) return;
 
-    if (!result?.followUp || !settings.characterFollowUps || !turn._followUp
-        || !cleaned.trim() || ['continue', 'append', 'appendFinal'].includes(type)) return;
-    const stillSelected = () => revision === replyRevision && settings.enabled && settings.characterFollowUps && isCurrent()
-        && msg.mes === cleaned && msg.variables?.[slot]?.state === state;
+    let final = { state, persona: turn._personaState, text: cleaned };
+    const stillSelected = () => revision === replyRevision && settings.enabled && isCurrent()
+        && msg.mes === final.text && msg.variables?.[slot]?.state === final.state
+        && msg.variables?.[slot]?.personaState === final.persona;
+    if (result?.followUp && settings.characterFollowUps && turn._followUp
+        && cleaned.trim() && !['continue', 'append', 'appendFinal'].includes(type)) {
+        try {
+            if (!stillSelected()) return;
+            const finish = await turn._followUp(cleaned, state, turn._personaState, () => settings.characterFollowUps && stillSelected());
+            if (finish && settings.characterFollowUps && stillSelected()) {
+                const text = cleaned.trimEnd() + '\n\n' + finish.extra;
+                if (await writeTurnState(finish.state, finish.persona, msg, slot, stillSelected, text)) {
+                    final = { state: finish.state, persona: finish.persona, text };
+                }
+            }
+        } catch (err) {
+            console.warn('[OW] Character follow-up failed:', err.message);
+        }
+    }
+
+    // Last, so the follow-up's text is part of what is asked about. A failed or outdated question changes nothing.
+    if (!result?.ask || !turn._question || typeof turn._lore?.replyQuestion !== 'function') return;
     try {
+        const about = { ask: result.ask, userText, reply: final.text };
+        const question = turn._lore.replyQuestion({ ...about, state: final.state });
+        if (!question || !stillSelected()) return;
+        const answer = await turn._question(question);
         if (!stillSelected()) return;
-        const finish = await turn._followUp(cleaned, state, turn._personaState, stillSelected);
-        if (!finish || !stillSelected()) return;
-        await writeTurnState(finish.state, finish.persona, msg, slot, stillSelected,
-            cleaned.trimEnd() + '\n\n' + finish.extra);
+        const next = turn._lore.applyAnswer({ ...about, state: final.state, answer });
+        if (next) await writeTurnState(next, final.persona, msg, slot, stillSelected, final.text, false);
     } catch (err) {
-        console.warn('[OW] Character follow-up failed:', err.message);
+        console.warn('[OW] Reply question failed:', err.message);
     }
 }
 
@@ -2477,6 +2514,7 @@ function saveSettings() {
                         }
 
                         lastTurnResult._followUp = makeReplyFollowUp(_origFetch, url, opts, payload, ctx, turnInput, activeLore);
+                        lastTurnResult._question = makeReplyQuestion(_origFetch, url, opts, payload, ctx);
 
                         // v2.3.0 — run the lore's generation plan (repair / beats) per the model profile
                         if (turnResult.generationPlan && _profile.txMode && _profile.txMode !== 'single') {

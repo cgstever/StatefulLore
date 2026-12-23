@@ -20,6 +20,7 @@ Local change in `core.js` for Master World. Both completion paths pass the playe
 | `core.js` / `index.js` / `manifest.json` | Extension code as deployed (core.js + manifest = 2.3.0, model profiles). |
 | `_character_followup_test.mjs` | Reply-triggered continuation checks, including the real X-Change engine and StatefulLore fetch hook with a simulated generation endpoint. Run with Node. |
 | `_lore_update_test.mjs` | Check Update installs the announced version: stale raw GitHub copy refetched via the contents API (plain and refs/heads URLs), a still-stale copy refused before activation, legacy entries with no saved versionUrl recovered from the lore's data. Run with Node (last two checks need network). |
+| `_reply_question_test.mjs` | Hidden question after a reply (lore `replyQuestion` / `applyAnswer`): result saved, text untouched, failure, swipe, edit, new message or persona reset while it runs, follow-up text included. Run with Node. |
 | `MODEL_PROFILES.md` | How model profiles work (sampler / lore knobs / txMode repair·beats). Ships in the repo. |
 | `.push_files.py` | Push files to `cgstever/StatefulLore` (Contents API; PAT read from root `api-keys.txt`). `python3 .push_files.py "msg" local=repo/path ...` |
 | `_push_v2*.py`, `_push_v208_bootstrap.py` | Old one-off push scripts (history). |

@@ -34,10 +34,6 @@ const DEFAULTS = {
     // the panel yourself from the Float button.
     autoOpenHud: true,
     characterFollowUps: true,
-    // v2.3.14: a separate model for the hidden outfit questions (any OpenAI-compatible address). Blank = the chat model;
-    // null = not set here, so outfit_reader.json in the extension's folder counts, if there is one.
-    readerUrl: null,
-    readerModel: null,
 };
 
 // -- Runtime state -----------------------------------------------------------
@@ -1159,51 +1155,16 @@ function makeReplyFollowUp(origFetch, url, opts, payload, ctx, input, lore) {
 
 // v2.3.12 — one short hidden question about the finished reply, to the same model and connection. The lore writes the
 // question and reads the answer (replyQuestion / applyAnswer); nothing of it is shown in the chat.
-let _readerPreset = {};    // { "url": "...", "model": "..." }
-async function loadReaderPreset() {
-    try {
-        const tag = [...document.querySelectorAll('script[src*="/third-party/"]')].find(t => /\/statefull?lore\/index\.js/i.test(t.src));
-        if (!tag) return;
-        const response = await fetch(new URL('outfit_reader.json?t=' + Date.now(), tag.src), { cache: 'no-store' });
-        if (response.ok) _readerPreset = await response.json() || {};
-        for (const [id, value] of [['ow-reader-url', readerSetting()[0]], ['ow-reader-model', readerSetting()[1]]]) {
-            const el = document.getElementById(id);
-            if (el) el.value = value;
-        }
-    } catch (_) { /* no preset: the chat model reads */ }
-}
-const readerSetting = () => [String(settings.readerUrl ?? _readerPreset.url ?? '').trim(), String(settings.readerModel ?? _readerPreset.model ?? '').trim()];
-let _readerRestUntil = 0;   // after a failure the chat model answers for a minute before the reader is tried again
 function makeReplyQuestion(origFetch, url, opts, payload, ctx) {
     const api = ctx.mainApi;
-    const send = async (body, wait) => {
-        const response = await origFetch(url, { ...opts, body: JSON.stringify(body), signal: AbortSignal.timeout(wait) });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        return ctx.extractMessageFromData(await response.json(), api) || '';
-    };
-    const plain = question => ({ messages: question.messages, stream: false, temperature: 0, max_tokens: question.maxTokens || 300,
-        json_schema: { name: 'answer', strict: true, value: question.schema } });
     return async (question) => {
-        const [readerUrl, readerModel] = readerSetting();
-        if (readerUrl && readerModel && api === 'openai' && Date.now() >= _readerRestUntil) {
-            const same = () => { const now = readerSetting(); return now[0] === readerUrl && now[1] === readerModel; };
-            try {
-                // Only these fields, never the chat request's own: SillyTavern adds the saved Custom key to any custom
-                // address, and an included header replaces it. It drops reasoning_effort for models it doesn't know.
-                const text = await send({ ...plain(question), chat_completion_source: 'custom', custom_url: readerUrl, model: readerModel,
-                    custom_include_body: 'reasoning_effort: "none"', custom_include_headers: 'Authorization: "Bearer none"' }, 25000);   // a cold model needs about 8 s to load
-                const answer = JSON.parse(text);
-                if (!answer || typeof answer !== 'object' || Array.isArray(answer) || (question.schema?.required || []).some(k => !Object.hasOwn(answer, k))) throw new Error('unusable answer');
-                if (same()) return text;
-            } catch (err) {
-                if (same()) _readerRestUntil = Date.now() + 60000;
-                console.warn('[OW] Outfit reader unavailable, using the chat model:', err.message);
-            }
-        }
-        const body = { ...payload, ...plain(question) };
+        const body = { ...payload, messages: question.messages, stream: false, temperature: 0, max_tokens: question.maxTokens || 300,
+            json_schema: { name: 'answer', strict: true, value: question.schema } };
         if (Object.hasOwn(body, 'n')) body.n = 1;
         for (const key of ['tools', 'tool_choice', 'response_format', 'stream_options', 'max_completion_tokens', 'stop']) delete body[key];
-        return send(body, 45000);
+        const response = await origFetch(url, { ...opts, body: JSON.stringify(body), signal: AbortSignal.timeout(45000) });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return ctx.extractMessageFromData(await response.json(), api) || '';
     };
 }
 
@@ -1514,21 +1475,6 @@ function getSettingsHtml() {
             </div>
         </div>
 
-        <div class="inline-drawer">
-            <div class="inline-drawer-toggle inline-drawer-header">
-                <b>Outfit reader</b>
-                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-            </div>
-            <div class="inline-drawer-content">
-                <label>Address
-                    <input type="text" id="ow-reader-url" class="text_pole" placeholder="(blank = chat model)">
-                </label>
-                <label>Model
-                    <input type="text" id="ow-reader-model" class="text_pole" placeholder="(blank = chat model)">
-                </label>
-            </div>
-        </div>
-
         <div id="ow-module-settings"></div>
     </div>`;
 }
@@ -1550,12 +1496,6 @@ function bindSettingsEvents() {
         if (v) openActiveFloat();   // tick it and the panel appears straight away
     });
     bindCheckbox('ow-character-follow-ups', 'characterFollowUps');
-    for (const [id, key] of [['ow-reader-url', 'readerUrl'], ['ow-reader-model', 'readerModel']]) {
-        const el = document.getElementById(id);
-        if (!el) continue;
-        el.value = readerSetting()[key === 'readerUrl' ? 0 : 1];
-        el.addEventListener('change', () => { settings[key] = el.value.trim(); _readerRestUntil = 0; saveSettings(); });
-    }
     bindCheckbox('ow-skip-greeting', 'skipGreetingInHistory');
 
     const recentMsgEl = document.getElementById('ow-recent-msg-count');
@@ -2244,7 +2184,6 @@ function saveSettings() {
 
 (async function init() {
     loadSettings();
-    loadReaderPreset();
 
     if (settings.server_lores && Object.keys(settings.server_lores).length > 0) {
         for (const [key, entry] of Object.entries(settings.server_lores)) {

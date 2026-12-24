@@ -1168,6 +1168,54 @@ function makeReplyQuestion(origFetch, url, opts, payload, ctx) {
     };
 }
 
+// v2.3.13 — hidden questions before the first reply of a new chat (lore startQuestion / applyStart). The answers are
+// kept per chat and card, so a swipe or a retry of the first reply does not ask again; the result is saved with it.
+const _startAnswers = new Map();
+// Capture the selected messages before the first await. An old request must not arm
+// the next reply, update the new chat's HUD or replace a reset persona.
+function startGuard(ctx, lore, signal) {
+    const revision = replyRevision, id = _currentChatId(ctx), card = ctx.characterId;
+    const selected = (ctx.chat || []).map(m => [m, m?.mes, m?.swipe_id, m?.variables?.[m.swipe_id || 0]]);
+    const current = () => {
+        const now = SillyTavern.getContext(), chat = now.chat || [];
+        return settings.enabled && activeLore === lore && !signal?.aborted && revision === replyRevision
+            && id === _currentChatId(now) && card === now.characterId && chat.length === selected.length
+            && selected.every(([m, text, slot, data], i) => chat[i] === m && m?.mes === text
+                && m?.swipe_id === slot && m?.variables?.[slot || 0] === data);
+    };
+    return current;
+}
+async function askChatStart(lore, input, ctx, ask, current = () => true) {
+    if (typeof lore?.startQuestion !== 'function' || typeof lore.applyStart !== 'function') return input.state;
+    const first = (ctx.chat || []).find(m => m && !m.is_user && !m.is_system);
+    const text = t => resolveMacros(String(t || ''), ctx);
+    const about = { state: input.state, charName: input.charNameHint, cardDescription: text(input.cardDescription),
+        opening: [text(input.cardScenario), text(first?.mes)].filter(Boolean).join('\n').slice(0, 3500) };
+    if (!lore.startQuestion({ ...about, answers: [] })) return input.state;   // not a new chat, or nothing to ask
+    const key = input.chatId ? JSON.stringify([input.chatId, ctx.characterId, about.charName, about.cardDescription, about.opening]) : null;
+    const cached = key && _startAnswers.get(key);
+    const answers = cached?.lore === lore ? cached.answers : [];
+    try {
+        if (!answers.length) {
+            for (let i = 0; i < 4; i++) {
+                const question = lore.startQuestion({ ...about, answers });
+                if (!question) break;
+                answers.push(question.skip ? '' : await ask(question));
+                if (!current()) return input.state;
+            }
+            if (!answers.length) return input.state;
+            if (key) {
+                if (_startAnswers.size >= 32) _startAnswers.delete(_startAnswers.keys().next().value);
+                _startAnswers.set(key, { lore, answers });
+            }
+        }
+        return lore.applyStart({ ...about, answers }) || input.state;
+    } catch (err) {
+        console.warn('[OW] Chat-start question failed:', err.message);
+        return input.state;
+    }
+}
+
 async function onMessageReceived(messageIndex, type) {
     if (!settings.enabled || !lastTurnResult) return;
 
@@ -1272,12 +1320,19 @@ async function onMessageReceived(messageIndex, type) {
     // Last, so the follow-up's text is part of what is asked about. A failed or outdated question changes nothing.
     if (!result?.ask || !turn._question || typeof turn._lore?.replyQuestion !== 'function') return;
     try {
-        const about = { ask: result.ask, userText, reply: final.text };
-        const question = turn._lore.replyQuestion({ ...about, state: final.state });
-        if (!question || !stillSelected()) return;
-        const answer = await turn._question(question);
-        if (!stillSelected()) return;
-        const next = turn._lore.applyAnswer({ ...about, state: final.state, answer });
+        const about = { ask: result.ask, userText, reply: final.text, state: final.state, answers: [] };
+        // Engines before 7.31.0 ask one question and read a single answer.
+        const most = typeof turn._lore.startQuestion === 'function' ? 4 : 1;
+        for (let i = 0; i < most; i++) {
+            const question = turn._lore.replyQuestion(about);
+            if (!question) break;
+            if (!stillSelected()) return;
+            about.answers.push(await turn._question(question));
+            if (!stillSelected()) return;
+        }
+        if (!about.answers.length) return;
+        about.answer = about.answers[0];
+        const next = turn._lore.applyAnswer(about);
         if (next) await writeTurnState(next, final.persona, msg, slot, stillSelected, final.text, false);
     } catch (err) {
         console.warn('[OW] Reply question failed:', err.message);
@@ -2328,7 +2383,17 @@ function saveSettings() {
                                 locationOverride: settings.locationOverride || '',
                                 scenarioOverride: settings.scenarioOverride || '',
                             };
+                            let current = null;
+                            const valid = () => !current || current();
+                            const cancel = () => Promise.reject(Object.assign(new Error('Chat changed during outfit initialization'), { name: 'AbortError' }));
+                            const sendQuestion = makeReplyQuestion(_origFetch, url, opts, payload, ctx);
+                            turnInput.state = state = await askChatStart(activeLore, turnInput, ctx, question => {
+                                current ||= startGuard(ctx, activeLore, opts.signal);
+                                return sendQuestion(question);
+                            }, valid);
+                            if (!valid()) return cancel();
                             turnResult = await activeLore.processTurn(turnInput);
+                            if (!valid()) return cancel();
                         } catch (ex) {
                             console.error('[OW] processTurn error:', ex);
                             _pushDebugMarker('PROCESS_TURN_ERROR', String(ex && ex.stack || ex));

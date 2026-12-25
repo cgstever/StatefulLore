@@ -701,19 +701,31 @@ const MODEL_PROFILES = [
     { match: 'anubis-mini', label: 'Anubis-Mini 8B', sampler: { temperature: 0.9, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
       lore: { tx_words: 450, no_form: true, reply_hint: 'Answer in character in one or two paragraphs (60 to 120 words): what you say, do and feel, written in first person as the character. Write only your own part: never write what the user says or does.' }, txMode: 'repair', maxRepairs: 3 },
 ];
-const DEFAULT_PROFILE = { label: 'default', sampler: {}, lore: {}, txMode: 'single', maxRepairs: 0 };
+// Any other model gets what worked on every small model tested; its sampler stays the user's own. Large hosted models can
+// fill the scene form and keep their own length and voice.
+const DEFAULT_PROFILE = { label: 'default', sampler: {}, lore: { tx_words: 450, no_form: true, reply_hint: 'Answer in character in one or two paragraphs (60 to 120 words): what you say, do and feel, written in first person as the character. Write only your own part: never write what the user says or does.' }, txMode: 'repair', maxRepairs: 3 };
+const LARGE_PROFILE = { label: 'large', sampler: {}, lore: {}, txMode: 'single', maxRepairs: 0 };
+// A hosted family name in a derivative or quantized local model is not a capability claim.
+const LOCAL_VARIANT = /(?:^|[^a-z0-9])(?:distill(?:ed)?|gguf|local|\d+(?:\.\d+)?b|q[2-8](?:_[a-z0-9]+)*)(?=$|[^a-z0-9])/i;
+const LARGE_MODELS = /\b(?:gpt-[4-9](?:o|\.\d+)?\b|o[1-9]\b|claude|gemini|grok|deepseek-(?:v|chat|r)|command-r-plus)/i;
 
 function pickProfile(modelName) {
     const m = String(modelName || '').toLowerCase();
     const custom = (settings && Array.isArray(settings.modelProfiles)) ? settings.modelProfiles : [];
     for (const p of custom.concat(MODEL_PROFILES)) {
-        if (p && p.match && m.includes(String(p.match).toLowerCase())) return Object.assign({}, DEFAULT_PROFILE, p);
+        if (p && p.match && m.includes(String(p.match).toLowerCase())) {
+            const base = MODEL_PROFILES.find(item => m.includes(item.match)) ||
+                (!LOCAL_VARIANT.test(m) && LARGE_MODELS.test(m) ? LARGE_PROFILE : DEFAULT_PROFILE);
+            return { ...base, ...p, lore: { ...base.lore, ...p.lore } };
+        }
     }
-    return DEFAULT_PROFILE;
+    return !LOCAL_VARIANT.test(m) && LARGE_MODELS.test(m) ? LARGE_PROFILE : DEFAULT_PROFILE;
 }
 
+// Some chat templates leak the role word or a control token in front of a continued reply.
+const _cleanModelText = t => String(t || '').replace(/^(?:\s*(?:<\|[^|>]*\|>|(?:assistant|model)(?=\s*\n|\s*$|\s*:)[ \t:]*|#{1,4} [^\n]{1,90}(?:\n|$)))+\s*/i, '');
 function _replyText(json) {
-    try { return json.choices[0].message.content || ''; } catch (_) { return ''; }
+    try { return _cleanModelText(json.choices[0].message.content); } catch (_) { return ''; }
 }
 
 // Runs the lore's generation plan for one request. Returns a Response for ST, or null to pass through.
@@ -762,13 +774,19 @@ async function runGenerationPlan(origFetch, url, opts, payload, plan, profile) {
         // paragraph. The good writing is kept; nothing is rerolled.
         const first = await post(payload);
         if (!first.ok) return null;
-        let text = String(first.text || '');
+        const cleanRole = s => String(s || '').replace(/^\s*(?:<\|im_start\|>)?assistant:?[ \t]*\r?\n+/i, '').trim();
+        let text = cleanRole(first.text);
+        if (['length','content_filter'].includes(first.json?.choices?.[0]?.finish_reason)) return respond(first, text);
         const chk = activeLore.checkReply(text, plan);
         if (!chk.missingBeats.length || !Array.isArray(plan.beatNotes)) return respond(first, text);
         const paras = text.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
         const closing = paras.length > 1 ? paras.pop() : '';
         const msgs = payload.messages.map(m => ({ ...m }));
         for (const bi of chk.missingBeats.slice(0, profile.maxRepairs || 3)) {
+            const beat = plan.beats[bi];
+            const written = paras.concat(closing).join('\n\n');
+            const missing = activeLore.checkReply(written, {beats:[beat]}).missing;
+            if (!missing.length) continue;
             const note = (plan.beatNotes[bi] || '').replace(/^Write the (first|next) paragraph/, 'Write one more paragraph');
             let got = '';
             for (let a = 0; a < 2 && !got; a++) {
@@ -776,9 +794,16 @@ async function runGenerationPlan(origFetch, url, opts, payload, plan, profile) {
                     max_tokens: 260 });
                 const r = await post(body);
                 if (!r.ok) break;
-                const t = String(r.text || '').replace(/<\/?[a-zA-Z][\w-]*[^>]*>/g, '').trim();
-                if (t && !activeLore.checkReply(t, { beats: [plan.beats[bi]] }).missing.length) got = t;
-                else if (t && a === 1) got = t;   // second try: keep it even if a keyword is missing
+                if (['length','content_filter'].includes(r.json?.choices?.[0]?.finish_reason)) break;
+                const chunks = cleanRole(r.text).replace(/<\/?[a-zA-Z][\w-]*[^>]*>/g, '').split(/\n\s*\n/);
+                for (const chunk of chunks) {
+                    const t = chunk.trim();
+                    if (!t || /^(?:assistant|user|system):?(?:\s*$|\n)/im.test(t) || written.includes(t)) continue;
+                    if (!activeLore.checkReply(t, { beats: [{ ...beat, axes: missing }] }).missing.length) {
+                        got = t;
+                        break;
+                    }
+                }
             }
             if (got) paras.push(got);
         }
@@ -1155,16 +1180,93 @@ function makeReplyFollowUp(origFetch, url, opts, payload, ctx, input, lore) {
 
 // v2.3.12 — one short hidden question about the finished reply, to the same model and connection. The lore writes the
 // question and reads the answer (replyQuestion / applyAnswer); nothing of it is shown in the chat.
+// Only structured questions with a declared contract. Leave free-text lore hooks alone.
+function checkedLoreAnswer(raw, schema) {
+    if (schema?.type !== 'object' || !schema.required?.length) return raw;
+    // Accept one complete answer. Never use a draft inside an unfinished thought,
+    // a nested example, or a clipped item name as the decision.
+    let text = String(raw ?? '').trim();
+    text = text.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, ' ');
+    if (/<think(?:ing)?>/i.test(text)) throw new Error('Unfinished thought before lore answer');
+    text = text.split(/<\/think(?:ing)?>/i).at(-1);
+    let value, start, quoted = false, escaped = false;
+    const stack = [];
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (c === '\\') escaped = true;
+            else if (c === '"') quoted = false;
+        } else if (c === '"' && stack.length) quoted = true;
+        else if (c === '{' || c === '[') {
+            if (!stack.length) start = i;
+            stack.push(c === '{' ? '}' : ']');
+        } else if (stack.length && (c === '}' || c === ']')) {
+            if (stack.pop() !== c) throw new Error('Malformed lore answer');
+            if (stack.length) continue;
+            let item;
+            try { item = JSON.parse(text.slice(start, i + 1)); } catch { continue; }
+            if (!schema.required.every(k => Object.hasOwn(item, k))) continue;
+            if (value !== undefined) throw new Error('Ambiguous lore answer');
+            value = item;
+        }
+    }
+    if (stack.length || value === undefined) throw new Error('No complete lore answer');
+    function valid(x, rule) {
+        if (!rule) return true;
+        if (rule.enum && !rule.enum.includes(x)) return false;
+        if (rule.type === 'object') return x !== null && typeof x === 'object' && !Array.isArray(x)
+            && (rule.required || []).every(k => Object.hasOwn(x, k))
+            && Object.entries(rule.properties || {}).every(([k, child]) => !Object.hasOwn(x, k) || valid(x[k], child));
+        if (rule.type === 'array') return Array.isArray(x) && !(x.length < rule.minItems || x.length > rule.maxItems)
+            && x.every(item => valid(item, rule.items));
+        if (rule.type === 'string') return typeof x === 'string' && !(Array.from(x).length < rule.minLength || Array.from(x).length > rule.maxLength);
+        return true;
+    }
+    if (!valid(value, schema)) throw new Error('Incomplete or invalid structured lore answer');
+    return JSON.stringify(value);
+}
 function makeReplyQuestion(origFetch, url, opts, payload, ctx) {
     const api = ctx.mainApi;
-    return async (question) => {
+    return async (question, current = () => true) => {
         const body = { ...payload, messages: question.messages, stream: false, temperature: 0, max_tokens: question.maxTokens || 300,
             json_schema: { name: 'answer', strict: true, value: question.schema } };
         if (Object.hasOwn(body, 'n')) body.n = 1;
         for (const key of ['tools', 'tool_choice', 'response_format', 'stream_options', 'max_completion_tokens', 'stop']) delete body[key];
-        const response = await origFetch(url, { ...opts, body: JSON.stringify(body), signal: AbortSignal.timeout(45000) });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        return ctx.extractMessageFromData(await response.json(), api) || '';
+        const signal = AbortSignal.timeout(45000);
+        const send = () => origFetch(url, { ...opts, body: JSON.stringify(body), signal });
+        let response = await send();
+        // One same-model retry only on an explicit structured-output rejection.
+        if ([400, 422].includes(response.status) && question.schema?.required?.length && response.text) {
+            const error = (await response.text()).slice(0, 2000);
+            if (/json[_ ]schema|response[_ ]format|structured outputs?/i.test(error)
+                && /unsupported|not supported|does not support|unknown (?:field|parameter)|unrecognized/i.test(error)
+                && !opts.signal?.aborted && current()) {
+                delete body.json_schema;
+                const instruction = 'Return only one JSON object matching this schema: ' + JSON.stringify(question.schema);
+                body.messages = body.messages.map((m, i) => i === body.messages.length - 1 ? { ...m, content: m.content + '\n\n' + instruction } : m);
+                response = await send();
+            }
+        }
+        const read = async () => {
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const data = await response.json();
+            if (data?.choices?.[0]?.finish_reason === 'content_filter') throw new Error('Filtered lore answer');
+            if (data?.choices?.[0]?.finish_reason === 'length') throw new Error('Interrupted lore answer');
+            return checkedLoreAnswer(ctx.extractMessageFromData(data, api) || '', question.schema);
+        };
+        try {
+            return await read();
+        } catch (err) {
+            // The model or its server ignored the format, or thought aloud until the limit: once more in plain words, with room.
+            if (!body.json_schema || /^(?:HTTP|Filtered)/.test(err.message) || !question.schema?.required?.length || opts.signal?.aborted || !current()) throw err;
+            delete body.json_schema;
+            const last = body.messages[body.messages.length - 1];
+            if (!/matching this schema/.test(last.content)) body.messages = [...body.messages.slice(0, -1), { ...last, content: last.content + '\n\nAnswer with only one JSON object matching this schema, nothing before or after it: ' + JSON.stringify(question.schema) }];
+            body.max_tokens = Math.max(1500, body.max_tokens * 4);
+            response = await send();
+            return read();
+        }
     };
 }
 
@@ -1184,6 +1286,87 @@ function startGuard(ctx, lore, signal) {
                 && m?.swipe_id === slot && m?.variables?.[slot || 0] === data);
     };
     return current;
+}
+// v2.3.16 — one hidden question before a reply (lore planQuestion / applyPlan): the lore settles something about the scene,
+// so the reply only has to write it. A failure or a changed chat leaves the state as it was.
+async function askPlan(lore, input, ask, current = () => true) {
+    if (typeof lore?.planQuestion !== 'function' || typeof lore.applyPlan !== 'function') return input.state;
+    const talk = (input.messages || []).filter(m => m.role !== 'system' && String(m.content || '').trim());
+    if (talk.at(-1)?.role !== 'user') return input.state;   // continuing a reply decides nothing new
+    const about = { state: input.state, charName: input.charNameHint, userText: talk.at(-1).content, lastReply: [...talk].reverse().find(m => m.role === 'assistant')?.content || '', answers: [] };
+    try {
+        const question = lore.planQuestion(about);
+        if (!question) return input.state;
+        about.answers.push(await ask(question));
+        return current() ? lore.applyPlan(about) || input.state : input.state;
+    } catch (err) {
+        console.warn('[OW] Question before the reply failed:', err.message);
+        return input.state;
+    }
+}
+// v2.3.16 — the lore may want the model to write the opening of this reply on its own first (lore openingRequest / applyOpening).
+// Returns that opening, or '' for an ordinary reply: no request, a failure, or a changed chat.
+async function askOpening(lore, about, origFetch, url, opts, payload, ctx, current = () => true) {
+    if (typeof lore?.openingRequest !== 'function' || typeof lore.applyOpening !== 'function') return '';
+    try {
+        const request = lore.openingRequest(about);
+        if (!request) return '';
+        const body = { ...payload, messages: request.messages, stream: false, max_tokens: request.maxTokens || 110 };
+        if (Object.hasOwn(body, 'n')) body.n = 1;
+        for (const key of ['tools', 'tool_choice', 'response_format', 'json_schema', 'stream_options', 'max_completion_tokens']) delete body[key];
+        const response = await origFetch(url, { ...opts, body: JSON.stringify(body), signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(45000)]) : AbortSignal.timeout(45000) });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const text = String(ctx.extractMessageFromData(await response.json(), ctx.mainApi) || '');
+        return current() ? String(lore.applyOpening({ text, state: about.state }) || '').trim() : '';
+    } catch (err) {
+        console.warn('[OW] Opening of the reply failed:', err.message);
+        return '';
+    }
+}
+// The opening in front of the model's continuation, once. A model that starts over with the same words is not doubled,
+// an empty answer stays empty, and thinking written into the text stays in front.
+function joinOpening(opening, rest) {
+    const said = String(rest || ''), think = (/^\s*<think>[\s\S]*?<\/think>\s*/i.exec(said) || [''])[0], body = said.slice(think.length), start = body.trimStart();
+    if (!start) return said;
+    if (start.startsWith(opening.slice(0, 40))) return think + start;
+    return think + opening + (/^\s/.test(body) ? '' : ' ') + body;
+}
+// Enough of the answer to know whether it starts over?
+function openingClear(opening, held) {
+    const text = held.trimStart();
+    if (/^<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$/i.test(text) || /^<think>/i.test(text) && !/<\/think>/i.test(text)) return false;
+    const start = text.replace(/^<think>[\s\S]*?<\/think>\s*/i, ''), known = opening.slice(0, 40);
+    return !!start && (start.length >= known.length || !known.startsWith(start));
+}
+// Puts the opening into the answer itself, so the chat shows, saves and reads one text. null = an answer in a form it does not know.
+async function withOpening(response, opening, streamed) {
+    if (!opening || !response?.ok) return response;
+    const headers = new Headers(response.headers); headers.delete('content-length'); headers.delete('content-encoding');
+    if (!streamed) {
+        const data = await response.json(), choice = data?.choices?.[0];
+        if (typeof choice?.message?.content !== 'string') return null;
+        choice.message.content = joinOpening(opening, choice.message.content);
+        return new Response(JSON.stringify(data), { status: response.status, headers });
+    }
+    const read = new TextDecoder(), write = new TextEncoder(), send = part => 'data: ' + JSON.stringify(part) + '\n';
+    let rest = '', held = '', event = null, done = false;
+    const release = () => { if (done || !event) return ''; done = true; return send({ ...event, choices: [{ ...event.choices[0], finish_reason: null, delta: { content: joinOpening(opening, held) } }] }) + '\n'; };
+    const line = text => {
+        if (done || !text.startsWith('data:')) return text + '\n';
+        const raw = text.slice(5).trim();
+        if (raw === '[DONE]') return release() + text + '\n';
+        let part; try { part = JSON.parse(raw); } catch { return text + '\n'; }
+        const choice = part?.choices?.[0], words = choice?.delta?.content;
+        if (!choice || choice.index > 0) return text + '\n';
+        if (typeof words === 'string' && words) { event ||= part; held += words; choice.delta.content = ''; }   // held back until it is clear whether the model starts over; anything else in the event goes on
+        const ready = choice.finish_reason || openingClear(opening, held) ? release() : '';
+        return choice.finish_reason ? ready + send(part) : send(part) + (ready ? '\n' + ready : '');
+    };
+    const through = new TransformStream({
+        transform(chunk, out) { rest += read.decode(chunk, { stream: true }); const lines = rest.split('\n'); rest = lines.pop(); const text = lines.map(x => line(x.replace(/\r$/, ''))).join(''); if (text) out.enqueue(write.encode(text)); },
+        flush(out) { const text = (rest ? line(rest) + '\n' : '') + release(); if (text) out.enqueue(write.encode(text)); },
+    });
+    return new Response(response.body.pipeThrough(through), { status: response.status, headers });
 }
 async function askChatStart(lore, input, ctx, ask, current = () => true) {
     if (typeof lore?.startQuestion !== 'function' || typeof lore.applyStart !== 'function') return input.state;
@@ -1292,7 +1475,7 @@ async function onMessageReceived(messageIndex, type) {
     } catch (_) { /* swallow */ }
 
     if (!isCurrent() || msg.mes !== assistantText) return;
-    const cleaned = result?.cleanedText ?? result?.cleaned_text ?? assistantText;
+    const cleaned = _cleanModelText(result?.cleanedText ?? result?.cleaned_text ?? assistantText) || assistantText;
     const state = result?.ok ? result.state : turn.state;
     if (!await writeTurnState(state, turn._personaState, msg, slot, () => isCurrent() && msg.mes === assistantText, cleaned)) return;
     if (!isCurrent()) return;
@@ -1327,7 +1510,7 @@ async function onMessageReceived(messageIndex, type) {
             const question = turn._lore.replyQuestion(about);
             if (!question) break;
             if (!stillSelected()) return;
-            about.answers.push(await turn._question(question));
+            about.answers.push(await turn._question(question, stillSelected));
             if (!stillSelected()) return;
         }
         if (!about.answers.length) return;
@@ -2277,6 +2460,7 @@ function saveSettings() {
         const _origFetch = window.fetch;
         window.fetch = async function (...args) {
             const [url, opts] = args;
+            let requestOpening = '', requestStreamed = false;
             const urlStr = typeof url === 'string' ? url : url?.url || '';
 
             // Only intercept generation POSTs when lore is active
@@ -2298,9 +2482,10 @@ function saveSettings() {
                         _pushDebugMarker('TURN_START', { mode: 'chat-completion' });
 
                         // v2.3.0 — model profile (see MODEL_PROFILES)
-                        const _profile = (settings.modelProfilesEnabled === false) ? DEFAULT_PROFILE
+                        const _profile = (settings.modelProfilesEnabled === false) ? LARGE_PROFILE
                             : pickProfile(payload.model || payload.custom_model || '');
-                        try { globalThis.XCW_PROFILE = Object.assign({}, _profile.lore || {}); } catch (_) { /* non-critical */ }
+                        const requestProfile = Object.assign({}, _profile.lore || {});
+                        try { globalThis.XCW_PROFILE = requestProfile; } catch (_) { /* non-critical */ }
                         for (const [k, v] of Object.entries(_profile.sampler || {})) payload[k] = v;
                         _pushDebugMarker('MODEL_PROFILE', { model: payload.model || payload.custom_model || '', profile: _profile.label, txMode: _profile.txMode });
 
@@ -2384,12 +2569,17 @@ function saveSettings() {
                                 scenarioOverride: settings.scenarioOverride || '',
                             };
                             let current = null;
-                            const valid = () => !current || current();
+                            const valid = () => globalThis.XCW_PROFILE === requestProfile && (!current || current());
                             const cancel = () => Promise.reject(Object.assign(new Error('Chat changed during outfit initialization'), { name: 'AbortError' }));
                             const sendQuestion = makeReplyQuestion(_origFetch, url, opts, payload, ctx);
                             turnInput.state = state = await askChatStart(activeLore, turnInput, ctx, question => {
                                 current ||= startGuard(ctx, activeLore, opts.signal);
-                                return sendQuestion(question);
+                                return sendQuestion(question, valid);
+                            }, valid);
+                            if (!valid()) return cancel();
+                            turnInput.state = state = await askPlan(activeLore, turnInput, question => {
+                                current ||= startGuard(ctx, activeLore, opts.signal);
+                                return sendQuestion(question, valid);
                             }, valid);
                             if (!valid()) return cancel();
                             turnResult = await activeLore.processTurn(turnInput);
@@ -2540,7 +2730,18 @@ function saveSettings() {
                             }
                         }
 
+                        // An answer that several calls write (generationPlan) or a hosted model gets no opening.
+                        const openGuard = startGuard(ctx, activeLore, opts.signal), said = [...messages].reverse().find(m => m.role === 'user');
+                        const opening = isPriorityTurn || turnResult.generationPlan || messages.at(-1)?.role !== 'user' || payload.n > 1 || payload.tools?.length || !/^(?:custom|openai)?$/.test(payload.chat_completion_source || '') ? ''
+                            : await askOpening(activeLore, { state, charName: charData?.name || '', userText: said?.content || '', messages: payload.messages }, _origFetch, url, opts, payload, ctx, openGuard);
+                        if (opts.signal?.aborted) return Promise.reject(Object.assign(new Error('Stopped'), { name: 'AbortError' }));
+                        if (opening) {
+                            if (payload.messages.at(-1)?.role === 'assistant') payload.messages.pop();
+                            payload.messages.push({ role: 'assistant', content: opening + ' ' });
+                            _pushDebugMarker('OPENING', opening);
+                        }
                         opts.body = JSON.stringify(payload);
+                        requestOpening = opening; requestStreamed = !!payload.stream;
 
                         // v2.0.5 — always log assembled prompt size to debug buffer (not gated on settings.debug)
                         _pushDebugMarker('PROMPT_ASSEMBLED', {
@@ -2793,6 +2994,10 @@ function saveSettings() {
                 }
             }
 
+            if (requestOpening) {
+                const response = await _origFetch.apply(this, args), copy = response.clone();
+                try { return await withOpening(response, requestOpening, requestStreamed) || copy; } catch (err) { console.warn('[OW] Opening not joined:', err.message); return copy; }
+            }
             return _origFetch.apply(this, args);
         };
         window._owFetchInstalled = true;

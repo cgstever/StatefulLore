@@ -683,6 +683,11 @@ globalThis.overwriteInterceptor = async function (chat, contextSize, abort, type
 // reroll up to maxRepairs times, keeping the best), 'beats' (one call per planned paragraph, stitched).
 // First match wins; substrings are matched case-insensitively against the model name.
 const MODEL_PROFILES = [
+    // The shared model on the P40 (Strata, infra/strata/README.md). `include` goes into the request as extra body fields;
+    // `keepStart` marks the part of the instructions that did not change since the last turn, so the server doesn't read it again.
+    { match: 'flash-next', label: 'Flash Next 125B', sampler: { temperature: 0.9, top_p: 0.95, frequency_penalty: 0, presence_penalty: 0.3 },
+      include: { reasoning_effort: 'none' }, keepStart: true, tidyEnd: true,
+      lore: { tx_words: 450, no_form: true, reply_hint: 'Write the next reply in character, first person: what you say, do and feel right now. Put spoken words in quotation marks. Let something new happen: no phrase, gesture or opening words from your earlier replies. The notes about clothes, mood and numbers are for you alone. Act them out; never mention them, and never say what you do not feel or do not wear. Write only your own part: never write what the user says or does. Length: two full paragraphs, 100 to 160 words, even when your earlier replies were shorter.' }, txMode: 'repair', maxRepairs: 3 },
     // filled in from the model ladder (tmp/local-tx-test); see MODEL_PROFILES.md beside this file
     // Chat test 2026-12-19 (30 cards, 10-turn chats): with the scene form and no hint, Euryale wrote broken form
     // lines (4/90) and narrated in third person; Qwen with no_form + reply_hint: 0 leaks, first person, ~97 words.
@@ -709,6 +714,24 @@ const LARGE_PROFILE = { label: 'large', sampler: {}, lore: {}, txMode: 'single',
 const LOCAL_VARIANT = /(?:^|[^a-z0-9])(?:distill(?:ed)?|gguf|local|\d+(?:\.\d+)?b|q[2-8](?:_[a-z0-9]+)*)(?=$|[^a-z0-9])/i;
 const LARGE_MODELS = /\b(?:gpt-[4-9](?:o|\.\d+)?\b|o[1-9]\b|claude|gemini|grok|deepseek-(?:v|chat|r)|command-r-plus)/i;
 
+// Extra body fields for this request, written as SillyTavern's own "include body" text (one `key: value` line each).
+let _lastStart = { chat: null, text: '' };
+function _addIncludes(payload, profile, chatId) {
+    if (!profile || (!profile.include && !profile.keepStart)) return;
+    const extra = { ...(profile.include || {}) }, first = payload.messages?.[0];
+    if (profile.keepStart && first?.role === 'system' && typeof first.content === 'string') {
+        const now = first.content, was = _lastStart.chat === chatId ? _lastStart.text : '';
+        let same = 0;
+        while (same < now.length && same < was.length && now[same] === was[same]) same++;
+        if (same < now.length) same = now.lastIndexOf('\n', same - 1) + 1;
+        if (same >= 2000) extra.strata_prefix = { message: 0, chars: same };
+        _lastStart = { chat: chatId, text: now };
+    }
+    const lines = Object.entries(extra).map(([k, v]) => k + ': ' + JSON.stringify(v));
+    const own = String(payload.custom_include_body || '').trimEnd();
+    payload.custom_include_body = (own ? own + '\n' : '') + lines.join('\n');
+}
+
 function pickProfile(modelName) {
     const m = String(modelName || '').toLowerCase();
     const custom = (settings && Array.isArray(settings.modelProfiles)) ? settings.modelProfiles : [];
@@ -720,6 +743,27 @@ function pickProfile(modelName) {
         }
     }
     return !LOCAL_VARIANT.test(m) && LARGE_MODELS.test(m) ? LARGE_PROFILE : DEFAULT_PROFILE;
+}
+
+// A reply that stops in the middle of a sentence keeps its whole sentences; an open quotation is closed. Left as it was, the
+// model copies the broken ending in its next replies.
+function _finishedText(text) {
+    const t = String(text || '').trimEnd(), shut = x => x + ((x.match(/“/g) || []).length > (x.match(/”/g) || []).length ? '”' : (x.match(/"/g) || []).length % 2 ? '"' : '');
+    if (!t) return text;
+    if (/[.!?…”"*)\]~—-]$/.test(t)) return shut(t);
+    const ends = [...t.matchAll(/[.!?…]+[”"*)]*(?=\s)/g)], last = ends.at(-1), at = last ? last.index + last[0].length : 0;
+    return shut(at > t.length * 0.4 ? t.slice(0, at) : t + '.');
+}
+async function _tidyReply(response) {
+    if (!response?.ok) return response;
+    try {
+        const data = await response.clone().json(), message = data?.choices?.[0]?.message;
+        if (typeof message?.content !== 'string' || message.tool_calls?.length) return response;
+        const text = _finishedText(message.content);
+        if (text === message.content) return response;
+        message.content = text;
+        return new Response(JSON.stringify(data), { status: response.status, headers: { 'Content-Type': 'application/json' } });
+    } catch (_) { return response; }
 }
 
 // Some chat templates leak the role word or a control token in front of a continued reply.
@@ -2460,7 +2504,7 @@ function saveSettings() {
         const _origFetch = window.fetch;
         window.fetch = async function (...args) {
             const [url, opts] = args;
-            let requestOpening = '', requestStreamed = false;
+            let requestOpening = '', requestStreamed = false, tidy = x => x;
             const urlStr = typeof url === 'string' ? url : url?.url || '';
 
             // Only intercept generation POSTs when lore is active
@@ -2740,8 +2784,9 @@ function saveSettings() {
                             payload.messages.push({ role: 'assistant', content: opening + ' ' });
                             _pushDebugMarker('OPENING', opening);
                         }
+                        try { _addIncludes(payload, _profile, ctx.getCurrentChatId?.() ?? ctx.chatId ?? null); } catch (_) { /* the request goes out without them */ }
                         opts.body = JSON.stringify(payload);
-                        requestOpening = opening; requestStreamed = !!payload.stream;
+                        requestOpening = opening; requestStreamed = !!payload.stream; if (_profile.tidyEnd && !payload.stream) tidy = _tidyReply;
 
                         // v2.0.5 — always log assembled prompt size to debug buffer (not gated on settings.debug)
                         _pushDebugMarker('PROMPT_ASSEMBLED', {
@@ -2996,9 +3041,9 @@ function saveSettings() {
 
             if (requestOpening) {
                 const response = await _origFetch.apply(this, args), copy = response.clone();
-                try { return await withOpening(response, requestOpening, requestStreamed) || copy; } catch (err) { console.warn('[OW] Opening not joined:', err.message); return copy; }
+                try { return await tidy(await withOpening(response, requestOpening, requestStreamed) || copy); } catch (err) { console.warn('[OW] Opening not joined:', err.message); return copy; }
             }
-            return _origFetch.apply(this, args);
+            return tidy(await _origFetch.apply(this, args));
         };
         window._owFetchInstalled = true;
         console.log('[OW] Fetch interceptor installed');
